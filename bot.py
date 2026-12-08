@@ -23,8 +23,9 @@ from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                       ReplyKeyboardMarkup, InputFile, CopyTextButton)
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, NetworkError, BadRequest, Conflict
-from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
-                          MessageHandler, PicklePersistence, filters, ContextTypes)
+from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler,
+                          CallbackQueryHandler, MessageHandler, PicklePersistence,
+                          filters, ContextTypes)
 
 
 # ============================== .env ==============================
@@ -127,9 +128,12 @@ BTN_SUPPORT = "🧑‍💻 تماس با پشتیبانی"
 BTN_AGENT = "🤝 درخواست نمایندگی"
 BTN_ORDERS = "🧾 سفارش‌های من"
 BTN_CANCEL_RECEIPT = "❌ لغو ارسال رسید و بازگشت"
+BTN_AUTO = "🎲 خودکار انتخاب کن!"
+BTN_BACK = "🏠 بازگشت به منوی اصلی"
 
+# BTN_AUTO عمداً در این مجموعه نیست (فقط در مرحله انتخاب نام کاربری معنی دارد)
 MENU_BUTTONS = {BTN_NEW, BTN_TEST, BTN_RENEW, BTN_MY, BTN_HELP, BTN_CREDIT,
-                BTN_INVITE, BTN_SUPPORT, BTN_AGENT, BTN_ORDERS, BTN_CANCEL_RECEIPT}
+                BTN_INVITE, BTN_SUPPORT, BTN_AGENT, BTN_ORDERS, BTN_CANCEL_RECEIPT, BTN_BACK}
 
 SUPPORT_TEXT = ("لطفا در قالب یک پیام درخواست و نکات قابل ملاحظه درباره خود را ارسال کرده "
                 "و سپس تا تماس از طرف ادمین منتظر بمانید")
@@ -165,12 +169,14 @@ STATUS_ICON = {"active": "🟢", "disabled": "🔴", "expired": "⚫️",
                "limited": "🟠", "on_hold": "🟡"}
 ORDER_STATUS_FA = {"awaiting_receipt": "منتظر رسید", "pending": "در انتظار بررسی",
                    "processing": "در حال انجام", "done": "✅ انجام شد", "rejected": "❌ رد شد",
-                   "cancelled": "لغو شد", "expired": "منقضی", "failed": "ناموفق"}
+                   "cancelled": "لغو شد", "expired": "منقضی", "failed": "ناموفق",
+                   "need_username": "منتظر نام کاربری جدید"}
 KIND_FA = {"credit": "شارژ کیف پول", "new": "خرید سرویس جدید", "renew": "تمدید سرویس"}
 
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,20}$")
 HTML = ParseMode.HTML
 TEST_TITLE = "اکانت تست"
+USERNAME_EXISTS = "USERNAME_EXISTS"
 
 
 # ============================== ابزارهای کوچک ==============================
@@ -235,8 +241,8 @@ async def safe_send(bot, chat_id, text, **kw) -> bool:
         return False
 
 
-async def notify_admin(bot, text):
-    await safe_send(bot, ADMIN_ID, text[:4000])
+async def notify_admin(bot, text, **kw):
+    await safe_send(bot, ADMIN_ID, text[:4000], **kw)
 
 
 # ============================== دیتابیس (SQLite) ==============================
@@ -398,7 +404,18 @@ def find_service(uname, uid):
 
 def username_taken_local(uname) -> bool:
     with conn() as c:
-        return c.execute("SELECT 1 FROM services WHERE username=?", (uname,)).fetchone() is not None
+        return c.execute("SELECT 1 FROM services WHERE lower(username)=lower(?)", (uname,)).fetchone() is not None
+
+
+def username_in_open_orders(uname, uid) -> bool:
+    """آیا کاربر دیگری همین نام را در یک سفارش باز (در جریان پرداخت/بررسی) دارد؟"""
+    cutoff = time.time() - 2 * 3600
+    with conn() as c:
+        return c.execute(
+            "SELECT 1 FROM orders WHERE kind='new' AND lower(username)=lower(?) AND user_id!=? "
+            "AND (status IN ('pending','processing','need_username') "
+            "OR (status='awaiting_receipt' AND created_at>=?))",
+            (uname, uid, cutoff)).fetchone() is not None
 
 
 def update_service_link(uname, link):
@@ -442,6 +459,18 @@ def user_orders(uid, limit=10):
     with conn() as c:
         return c.execute("SELECT * FROM orders WHERE user_id=? AND status NOT IN ('cancelled','expired') "
                          "ORDER BY id DESC LIMIT ?", (uid, limit)).fetchall()
+
+
+def get_rename_order(uid):
+    """سفارش پرداخت‌شده‌ای که منتظر نام کاربری جدید از طرف کاربر است."""
+    with conn() as c:
+        return c.execute("SELECT * FROM orders WHERE user_id=? AND status='need_username' "
+                         "ORDER BY id DESC LIMIT 1", (uid,)).fetchone()
+
+
+def set_order_username(oid, uname):
+    with conn() as c:
+        c.execute("UPDATE orders SET username=? WHERE id=?", (uname, oid))
 
 
 def claim_order(oid, from_status, to_status) -> bool:
@@ -649,15 +678,51 @@ async def panel_get_user(username):
     return None
 
 
-async def panel_user_exists(username):
+async def panel_username_taken(username):
+    """True = در پنل وجود دارد | False = آزاد است | None = نامشخص (ارتباط/دسترسی پنل مشکل دارد)"""
+    uname = username.strip()
     try:
-        r = await panel("GET", f"/api/user/{username}")
-        if r.status_code == 200:
-            return True
-        if r.status_code == 404:
-            return False
+        r = await panel("GET", f"/api/user/{uname}")
     except Exception as e:
-        logger.warning(f"panel_user_exists: {e}")
+        logger.warning(f"panel_username_taken: {e}")
+        return None
+    if r.status_code in (200, 403):
+        # 403 یعنی کاربر هست ولی متعلق به ادمین دیگری است
+        return True
+    if r.status_code != 404:
+        logger.warning(f"panel_username_taken: کد غیرمنتظره {r.status_code}")
+        return None
+    # بررسی تکمیلی بدون حساسیت به حروف بزرگ/کوچک
+    try:
+        r2 = await panel("GET", "/api/users", params={"search": uname, "limit": 50})
+        if r2.status_code == 200:
+            data = r2.json()
+            items = data.get("users", data) if isinstance(data, dict) else data
+            for u in items or []:
+                if str(u.get("username", "")).lower() == uname.lower():
+                    return True
+    except Exception as e:
+        logger.warning(f"panel_username_taken(search): {e}")
+    return False
+
+
+async def username_status(username, uid):
+    """'ok' = قابل استفاده | 'taken' = گرفته شده | 'error' = ارتباط با پنل برقرار نشد"""
+    if username_taken_local(username) or username_in_open_orders(username, uid):
+        return "taken"
+    t = await panel_username_taken(username)
+    if t is True:
+        return "taken"
+    if t is None:
+        return "error"
+    return "ok"
+
+
+async def generate_auto_username(uid):
+    for _ in range(10):
+        name = "user_" + secrets.token_hex(4)
+        if await username_status(name, uid) == "ok":
+            return name
     return None
 
 
@@ -681,6 +746,9 @@ async def panel_create_user(username: str, gb: float, days: int):
     }
     try:
         resp = await panel("POST", "/api/user", json=payload)
+        if resp.status_code == 409 or (resp.status_code in (400, 422)
+                                       and "already exists" in resp.text.lower()):
+            return False, USERNAME_EXISTS
         if resp.status_code not in (200, 201):
             return False, f"خطای پنل ({resp.status_code}): {resp.text[:300]}"
         link = sub_url(resp.json())
@@ -822,8 +890,16 @@ def cancel_receipt_keyboard():
     return ReplyKeyboardMarkup([[BTN_CANCEL_RECEIPT]], resize_keyboard=True)
 
 
+def username_keyboard():
+    return ReplyKeyboardMarkup([[BTN_AUTO], [BTN_BACK]], resize_keyboard=True)
+
+
 def back_menu_kb():
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به منوی اصلی", callback_data="menu")]])
+
+
+def user_reply_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("💬 پاسخ به مدیریت", callback_data="ureply")]])
 
 
 def duration_menu():
@@ -1016,6 +1092,21 @@ async def reward_referrer(bot, buyer_id, amount):
                               f"به کیف پولتان اضافه شد.")
 
 
+async def ask_new_username(bot, o):
+    """نام کاربری سفارش در پنل تکراری بود؛ سفارش پرداخت‌شده منتظر نام جدید از مشتری می‌ماند."""
+    oid = o["id"]
+    set_order_status(oid, "need_username")
+    await safe_send(
+        bot, o["user_id"],
+        f"⚠️ پرداخت شما ثبت شد، اما نام کاربری <code>{esc(o['username'])}</code> قبلاً در سامانه ثبت شده است.\n\n"
+        "✍️ لطفاً یک نام کاربری جدید (حروف کوچک لاتین، عدد و _ ، حداکثر 20 کاراکتر) بفرستید "
+        "یا دکمه «🎲 خودکار انتخاب کن!» را بزنید. سرویس شما بعد از آن بلافاصله ساخته می‌شود.",
+        parse_mode=HTML, reply_markup=username_keyboard())
+    await notify_admin(bot, f"⚠️ سفارش #{oid}: نام کاربری «{o['username']}» در پنل تکراری بود؛ "
+                            f"از کاربر {o['user_id']} نام جدید خواسته شد (پرداخت او ثبت شده است).")
+    return True, ""
+
+
 async def fulfill_order(bot, oid):
     o = get_order(oid)
     uid = o["user_id"]
@@ -1034,6 +1125,8 @@ async def fulfill_order(bot, oid):
     if o["kind"] == "new":
         ok, res = await panel_create_user(username, gb, days)
         if not ok:
+            if res == USERNAME_EXISTS:
+                return await ask_new_username(bot, o)
             return False, res
         link = res
         try:
@@ -1060,6 +1153,55 @@ async def fulfill_order(bot, oid):
         await notify_admin(bot, f"⚠️ سفارش #{oid} انجام شد ولی ارسال به کاربر {uid} ناموفق بود "
                                 f"(احتمالاً ربات را بلاک کرده).\nنام کاربری: {username}\nلینک: {link}")
     return True, ""
+
+
+async def handle_rename(update, context, ro, text):
+    """کاربر برای سفارش پرداخت‌شده‌ی دارای نام تکراری، نام جدید می‌فرستد."""
+    uid = update.effective_user.id
+    oid = ro["id"]
+    if text == BTN_AUTO:
+        name = await generate_auto_username(uid)
+        if not name:
+            await update.message.reply_text(
+                "❌ ارتباط با سامانه برقرار نشد. چند لحظه بعد دوباره دکمه را بزنید یا نام دلخواه بفرستید.",
+                reply_markup=username_keyboard())
+            return
+    else:
+        name = text.lower()
+        if not USERNAME_RE.match(name):
+            await update.message.reply_text(
+                "❌ نام کاربری نامعتبر است. فقط حروف کوچک لاتین، عدد و _ (بین 3 تا 20 کاراکتر) مجاز است.\n"
+                "برای ادامه سفارش، نام کاربری جدید بفرستید یا دکمه «🎲 خودکار انتخاب کن!» را بزنید.",
+                reply_markup=username_keyboard())
+            return
+        st = await username_status(name, uid)
+        if st == "taken":
+            await update.message.reply_text("❌ این نام کاربری هم قبلاً گرفته شده. نام دیگری بفرستید:",
+                                            reply_markup=username_keyboard())
+            return
+        if st == "error":
+            await update.message.reply_text("❌ ارتباط با سامانه برقرار نشد. چند لحظه بعد دوباره تلاش کنید.",
+                                            reply_markup=username_keyboard())
+            return
+    if not claim_order(oid, "need_username", "processing"):
+        await update.message.reply_text("این سفارش در حال پردازش است، چند لحظه صبر کنید.")
+        return
+    set_order_username(oid, name)
+    await update.message.reply_text(
+        f"✅ نام کاربری <code>{esc(name)}</code> انتخاب شد. در حال ساخت سرویس...",
+        parse_mode=HTML, reply_markup=main_keyboard())
+    try:
+        ok, err = await fulfill_order(context.bot, oid)
+    except Exception as e:
+        ok, err = False, f"استثنا: {e}"
+        logger.exception("rename fulfill")
+    if not ok:
+        claim_order(oid, "processing", "pending")
+        await safe_send(context.bot, ADMIN_ID,
+                        f"⚠️ ساخت سرویس سفارش #{oid} بعد از انتخاب نام کاربری جدید ناموفق بود:\n{err}\n\n"
+                        "بعد از رفع مشکل روی ✅ بزنید.", reply_markup=admin_keyboard(oid))
+        await update.message.reply_text(
+            "⏳ ساخت سرویس کمی با تاخیر مواجه شد؛ مدیریت به‌زودی آن را انجام می‌دهد.")
 
 
 async def handle_admin_decision(update, context, data):
@@ -1107,8 +1249,13 @@ async def handle_admin_decision(update, context, data):
         await notify_admin(context.bot, f"⚠️ انجام سفارش #{oid} ناموفق بود:\n{err}\n\n"
                                         f"بعد از رفع مشکل دوباره روی ✅ همان رسید بزن.")
         return
+    cur = get_order(oid)
+    if cur and cur["status"] == "need_username":
+        note = "⏳ پرداخت تایید شد؛ نام کاربری تکراری بود و از کاربر نام جدید خواسته شد."
+    else:
+        note = "✅ تایید شد و انجام/ارسال شد."
     try:
-        await q.edit_message_caption(caption=caption + "\n\n✅ تایید شد و انجام/ارسال شد.")
+        await q.edit_message_caption(caption=caption + "\n\n" + note)
     except Exception:
         pass
 
@@ -1172,6 +1319,9 @@ async def process_sms(bot, text: str, sender: str = "") -> str:
         claim_order(oid, "processing", "pending")
         await notify_admin(bot, f"⚠️ تایید خودکار سفارش #{oid} ناموفق بود:\n{err}")
         return "failed"
+    cur = get_order(oid)
+    if cur and cur["status"] == "need_username":
+        return "need_username"
     await notify_admin(bot, f"✅ سفارش #{oid} ({KIND_FA.get(o['kind'], o['kind'])} | {fmt(o['amount'])} تومان | "
                             f"کاربر {o['user_id']}) با پیامک بانک خودکار تایید شد.")
     return "ok"
@@ -1259,6 +1409,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(welcome_text(), reply_markup=main_keyboard())
 
 
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    clear_flow(context)
+    context.user_data.pop("reply_uid", None)
+    await update.message.reply_text("لغو شد.", reply_markup=main_keyboard())
+
+
 async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not user or not update.message:
@@ -1272,11 +1430,18 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if text in MENU_BUTTONS:
         clear_flow(context)
-        if text == BTN_CANCEL_RECEIPT:
+        if text in (BTN_CANCEL_RECEIPT, BTN_BACK):
             await update.message.reply_text("به منوی اصلی بازگشتید!", reply_markup=main_keyboard())
             return
 
     state = context.user_data.get("state")
+
+    # سفارش پرداخت‌شده‌ای که منتظر نام کاربری جدید است
+    if state is None and text not in MENU_BUTTONS:
+        ro = get_rename_order(user_id)
+        if ro:
+            await handle_rename(update, context, ro, text)
+            return
 
     if state == "waiting_custom_credit":
         context.user_data.pop("state", None)
@@ -1330,29 +1495,50 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("state", None)
         await notify_admin(
             context.bot,
-            f"🤝 درخواست نمایندگی جدید\n\n👤 نام: {user.full_name}\n"
-            f"🆔 یوزرنیم: @{user.username or 'ندارد'}\n🔢 آیدی: {user_id}\n\n💬 متن پیام:\n{text}")
+            f"🤝 پیام / درخواست نمایندگی جدید\n\n👤 نام: {user.full_name}\n"
+            f"🆔 یوزرنیم: @{user.username or 'ندارد'}\n🔢 آیدی: {user_id}\n\n💬 متن پیام:\n{text}",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✉️ پاسخ به کاربر", callback_data=f"areply_{user_id}")]]))
         await update.message.reply_text("🚀 پیام شما ارسال شد منتظر پاسخ مدیریت باشید.",
                                         reply_markup=main_keyboard())
         return
 
     if state == "waiting_username":
-        username = text.lower()
-        if not USERNAME_RE.match(username):
-            await update.message.reply_text(
-                "❌ نام کاربری نامعتبر است. فقط حروف کوچک لاتین، عدد و _ (بین 3 تا 20 کاراکتر) مجاز است:")
-            return
         order = context.user_data.get("order")
         if not order or "dk" not in order:
             context.user_data.pop("state", None)
             await update.message.reply_text("نشست منقضی شد. دوباره از منو شروع کن.", reply_markup=main_keyboard())
             return
-        if username_taken_local(username) or await panel_user_exists(username) is True:
-            await update.message.reply_text("❌ این نام کاربری قبلاً گرفته شده. نام دیگری وارد کنید:")
-            return
+        if text == BTN_AUTO:
+            username = await generate_auto_username(user_id)
+            if not username:
+                await update.message.reply_text(
+                    "❌ ارتباط با سامانه برقرار نشد. چند لحظه بعد دوباره امتحان کنید یا نام دلخواه بفرستید.",
+                    reply_markup=username_keyboard())
+                return
+        else:
+            username = text.lower()
+            if not USERNAME_RE.match(username):
+                await update.message.reply_text(
+                    "❌ نام کاربری نامعتبر است. فقط حروف کوچک لاتین، عدد و _ (بین 3 تا 20 کاراکتر) مجاز است:",
+                    reply_markup=username_keyboard())
+                return
+            st = await username_status(username, user_id)
+            if st == "taken":
+                await update.message.reply_text("❌ این نام کاربری قبلاً گرفته شده. نام دیگری وارد کنید:",
+                                                reply_markup=username_keyboard())
+                return
+            if st == "error":
+                await update.message.reply_text(
+                    "❌ ارتباط با سامانه برقرار نشد. چند لحظه بعد دوباره تلاش کنید.",
+                    reply_markup=username_keyboard())
+                return
         context.user_data.pop("state", None)
         order["username"] = username
         context.user_data["order"] = order
+        await update.message.reply_text(
+            f"✅ نام کاربری انتخاب‌شده: <code>{esc(username)}</code>",
+            parse_mode=HTML, reply_markup=main_keyboard())
         await update.message.reply_text(order_text(order), parse_mode=HTML, reply_markup=confirm_menu(order))
         return
 
@@ -1497,6 +1683,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_admin_decision(update, context, data)
         return
 
+    if data.startswith("areply_"):
+        if user_id != ADMIN_ID:
+            await ack(q, "فقط ادمین می‌تونه این کارو بکنه.", True)
+            return
+        try:
+            target = int(data[7:])
+        except ValueError:
+            await ack(q)
+            return
+        context.user_data["state"] = "admin_reply"
+        context.user_data["reply_uid"] = target
+        await ack(q)
+        await q.message.reply_text(
+            f"✍️ پیام خود را برای کاربر {target} بفرستید (متن، عکس، فایل و ...).\nبرای لغو: /cancel")
+        return
+
     if data == "check_join":
         if user_id != ADMIN_ID and is_banned(user_id):
             await ack(q, BANNED_TEXT, True)
@@ -1629,10 +1831,14 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.edit_message_text(pay_text(amount), parse_mode=HTML, reply_markup=pay_markup(amount))
                 return
 
-        if order["kind"] == "new" and (username_taken_local(order["username"])
-                                       or await panel_user_exists(order["username"]) is True):
-            await ack(q, "این نام کاربری در این فاصله گرفته شد. دوباره از منو شروع کن.", True)
-            return
+        if order["kind"] == "new":
+            st = await username_status(order["username"], user_id)
+            if st == "taken":
+                await ack(q, "این نام کاربری در این فاصله گرفته شد. دوباره از منو شروع کن.", True)
+                return
+            if st == "error":
+                await ack(q, "ارتباط با سامانه برقرار نشد؛ چند لحظه بعد دوباره تلاش کن.", True)
+                return
 
         cancel_awaiting(context.user_data.get("order_id"))
         context.user_data.pop("order_id", None)
@@ -1680,8 +1886,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.delete()
             except Exception:
                 pass
-            await context.bot.send_message(chat_id=user_id, text="✅ پرداخت از موجودی انجام شد.",
-                                           reply_markup=main_keyboard())
+            cur = get_order(oid)
+            if not (cur and cur["status"] == "need_username"):
+                await context.bot.send_message(chat_id=user_id, text="✅ پرداخت از موجودی انجام شد.",
+                                               reply_markup=main_keyboard())
         else:
             add_balance(user_id, amount)
             release_discount(code)
@@ -1696,6 +1904,11 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---------- بقیه ----------
     if data == "none":
+        return
+
+    if data == "ureply":
+        context.user_data["state"] = "waiting_agent_msg"
+        await q.message.reply_text("✍️ پیام خود را برای مدیریت بنویسید:", reply_markup=back_menu_kb())
         return
 
     if data == "menu":
@@ -1829,8 +2042,15 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_order_confirm(q, order)
             return
         context.user_data["state"] = "waiting_username"
-        await q.edit_message_text(
-            "✍️ سرویس مورد نظر انتخاب شد. لطفا یک نام کاربری با حروف کوچک لاتین (حداکثر 20 کاراکتر) وارد نمایید.")
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=user_id,
+            text="✍️ سرویس مورد نظر انتخاب شد. لطفا یک نام کاربری با حروف کوچک لاتین (حداکثر 20 کاراکتر) "
+                 "وارد نمایید یا دکمه «🎲 خودکار انتخاب کن!» را بزنید.",
+            reply_markup=username_keyboard())
         return
 
 
@@ -1896,8 +2116,51 @@ async def receipt_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     clear_flow(context)
     await msg.reply_text(
-    "✅ رسید پرداخت شما دریافت شد. پس از بررسی توسط ادمین به درخواست شما رسیدگی می گردد. لطفا از ارسال مجدد رسید خودداری نمایید.",
-    reply_markup=main_keyboard())
+        "✅ رسید پرداخت شما دریافت شد. اگر پیامک بانک ما را تایید کند، سفارش خودکار انجام می‌شود؛ "
+        "در غیر این صورت پس از بررسی ادمین انجام می‌گردد. لطفا از ارسال مجدد رسید خودداری نمایید.",
+        reply_markup=main_keyboard())
+
+
+# ============================== پیام مدیر به کاربر ==============================
+async def send_admin_message(bot, uid, text=None, copy_from=None) -> bool:
+    try:
+        if text is not None:
+            await bot.send_message(uid, f"📩 <b>پیام مدیریت</b>\n\n{esc(text)}",
+                                   parse_mode=HTML, reply_markup=user_reply_kb())
+        else:
+            await bot.send_message(uid, "📩 <b>پیام مدیریت:</b>", parse_mode=HTML)
+            await bot.copy_message(uid, copy_from[0], copy_from[1], reply_markup=user_reply_kb())
+        return True
+    except Exception as e:
+        logger.warning(f"ارسال پیام مدیر به {uid} ناموفق: {e}")
+        return False
+
+
+async def admin_reply_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """وقتی ادمین روی «پاسخ به کاربر» زده یا /sendto ID را بدون متن فرستاده، پیام بعدی‌اش برای کاربر ارسال می‌شود."""
+    msg = update.message
+    if not msg or context.user_data.get("state") != "admin_reply":
+        return
+    if (msg.text or "").strip() in MENU_BUTTONS:
+        context.user_data.pop("state", None)
+        context.user_data.pop("reply_uid", None)
+        return
+    uid = context.user_data.pop("reply_uid", None)
+    context.user_data.pop("state", None)
+    if not uid:
+        return
+    if msg.text:
+        ok = await send_admin_message(context.bot, uid, text=msg.text)
+    else:
+        ok = await send_admin_message(context.bot, uid, copy_from=(msg.chat_id, msg.message_id))
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("✉️ ارسال پیام دیگر به همین کاربر", callback_data=f"areply_{uid}")]])
+    await msg.reply_text(
+        "✅ برای کاربر ارسال شد." if ok else
+        "❌ ارسال ناموفق بود (کاربر ربات را بلاک کرده یا آیدی اشتباه است).",
+        reply_markup=kb)
+    raise ApplicationHandlerStop
+
 
 # ============================== دستورات ادمین ==============================
 async def cmd_adminhelp(update, context):
@@ -1905,13 +2168,40 @@ async def cmd_adminhelp(update, context):
         "🛠 دستورات ادمین:\n\n"
         "/stats — آمار\n/orders — سفارش‌های باز\n"
         "/userinfo ID — اطلاعات کاربر\n"
+        "/sendto ID متن — ارسال پیام به هر کاربر با آیدی عددی\n"
+        "(اگر فقط /sendto ID بزنید، پیام بعدی‌تان — متن، عکس، فایل — برای او ارسال می‌شود)\n"
         "/addbalance ID AMOUNT — افزایش موجودی\n"
         "/ban ID — مسدود کردن\n/unban ID — رفع مسدودی\n"
         "/maintenance on|off — حالت تعمیر\n"
         "/adddiscount CODE PERCENT [MAX]\n/discounts — لیست کدها\n/deldiscount CODE\n"
         "/addgift CODE AMOUNT\n/broadcast متن (یا ریپلای)\n"
         "/smstest متن پیامک — تست تایید خودکار\n"
-        "/panelcheck — بررسی اتصال پنل\n/backup — بکاپ فوری")
+        "/panelcheck — بررسی اتصال پنل\n/backup — بکاپ فوری\n"
+        "/cancel — لغو عملیات جاری")
+
+
+async def cmd_sendto(update, context):
+    parts = (update.message.text or "").split(None, 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        await update.message.reply_text(
+            "استفاده: /sendto user_id متن پیام\n"
+            "یا /sendto user_id (بدون متن) و بعد پیام خود را بفرستید\n"
+            "یا /sendto user_id به‌صورت ریپلای روی یک پیام")
+        return
+    uid = int(parts[1])
+    src = update.message.reply_to_message
+    if len(parts) >= 3 and parts[2].strip():
+        ok = await send_admin_message(context.bot, uid, text=parts[2].strip())
+    elif src:
+        ok = await send_admin_message(context.bot, uid, copy_from=(src.chat_id, src.message_id))
+    else:
+        context.user_data["state"] = "admin_reply"
+        context.user_data["reply_uid"] = uid
+        await update.message.reply_text(
+            f"✍️ پیام خود را برای کاربر {uid} بفرستید (متن، عکس، فایل و ...).\nبرای لغو: /cancel")
+        return
+    await update.message.reply_text(
+        "✅ ارسال شد." if ok else "❌ ارسال ناموفق بود (کاربر ربات را بلاک کرده یا آیدی اشتباه است).")
 
 
 async def cmd_stats(update, context):
@@ -1919,7 +2209,8 @@ async def cmd_stats(update, context):
         users = c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
         banned = c.execute("SELECT COUNT(*) n FROM users WHERE banned=1").fetchone()["n"]
         svcs = c.execute("SELECT COUNT(*) n FROM services").fetchone()["n"]
-        pend = c.execute("SELECT COUNT(*) n FROM orders WHERE status IN ('pending','processing')").fetchone()["n"]
+        pend = c.execute("SELECT COUNT(*) n FROM orders WHERE status IN "
+                         "('pending','processing','need_username')").fetchone()["n"]
         rev = c.execute("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE status='done' "
                         "AND method='card' AND kind!='credit'").fetchone()["s"]
         wal = c.execute("SELECT COALESCE(SUM(amount),0) s FROM orders WHERE status='done' "
@@ -1937,7 +2228,7 @@ async def cmd_stats(update, context):
 
 async def cmd_orders(update, context):
     with conn() as c:
-        rows = c.execute("SELECT * FROM orders WHERE status IN ('pending','processing') "
+        rows = c.execute("SELECT * FROM orders WHERE status IN ('pending','processing','need_username') "
                          "ORDER BY id DESC LIMIT 20").fetchall()
     if not rows:
         await update.message.reply_text("سفارش بازی وجود ندارد.")
@@ -1958,6 +2249,7 @@ async def cmd_userinfo(update, context):
              f"👥 دعوت‌ها: {referral_count(uid)}", f"📦 سرویس‌ها: {len(svcs)}"]
     for s in svcs:
         lines.append(f" • {s['username']} ({s['title']})")
+    lines.append(f"\n✉️ پیام به این کاربر: /sendto {uid}")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -2230,10 +2522,12 @@ def main():
     private = filters.ChatType.PRIVATE
     admin_only = filters.User(ADMIN_ID) & private
     app.add_handler(CommandHandler("start", start, filters=private))
+    app.add_handler(CommandHandler("cancel", cmd_cancel, filters=private))
     app.add_handler(CommandHandler("adminhelp", cmd_adminhelp, filters=admin_only))
     app.add_handler(CommandHandler("stats", cmd_stats, filters=admin_only))
     app.add_handler(CommandHandler("orders", cmd_orders, filters=admin_only))
     app.add_handler(CommandHandler("userinfo", cmd_userinfo, filters=admin_only))
+    app.add_handler(CommandHandler("sendto", cmd_sendto, filters=admin_only))
     app.add_handler(CommandHandler("addbalance", cmd_addbalance, filters=admin_only))
     app.add_handler(CommandHandler("ban", cmd_ban, filters=admin_only))
     app.add_handler(CommandHandler("unban", cmd_unban, filters=admin_only))
@@ -2247,6 +2541,8 @@ def main():
     app.add_handler(CommandHandler("backup", cmd_backup, filters=admin_only))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast, filters=admin_only))
     app.add_handler(CallbackQueryHandler(callback_router))
+    # گروه -1: قبل از بقیه اجرا می‌شود و فقط وقتی ادمین در حالت «پاسخ به کاربر» است پیام را مصرف می‌کند
+    app.add_handler(MessageHandler(admin_only & ~filters.COMMAND, admin_reply_handler), group=-1)
     app.add_handler(MessageHandler(private & (filters.PHOTO | filters.Document.IMAGE), receipt_handler))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, text_router))
     app.add_error_handler(on_error)
