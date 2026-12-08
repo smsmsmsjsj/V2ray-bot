@@ -726,6 +726,19 @@ async def generate_auto_username(uid):
     return None
 
 
+async def make_unique_username(base, uid):
+    """مثل اسپید یور: به نام وارد‌شده پسوند _عدد اضافه می‌کند. خروجی: (name, 'ok'|'taken'|'error')"""
+    base = base[:14]
+    for _ in range(10):
+        name = f"{base}_{secrets.randbelow(90000) + 10000}"
+        st = await username_status(name, uid)
+        if st == "ok":
+            return name, "ok"
+        if st == "error":
+            return None, "error"
+    return None, "taken"
+
+
 async def panel_delete_user(username):
     try:
         await panel("DELETE", f"/api/user/{username}")
@@ -1174,7 +1187,7 @@ async def handle_rename(update, context, ro, text):
                 "برای ادامه سفارش، نام کاربری جدید بفرستید یا دکمه «🎲 خودکار انتخاب کن!» را بزنید.",
                 reply_markup=username_keyboard())
             return
-        st = await username_status(name, uid)
+        name, st = await make_unique_username(name, uid)
         if st == "taken":
             await update.message.reply_text("❌ این نام کاربری هم قبلاً گرفته شده. نام دیگری بفرستید:",
                                             reply_markup=username_keyboard())
@@ -1523,7 +1536,7 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "❌ نام کاربری نامعتبر است. فقط حروف کوچک لاتین، عدد و _ (بین 3 تا 20 کاراکتر) مجاز است:",
                     reply_markup=username_keyboard())
                 return
-            st = await username_status(username, user_id)
+            username, st = await make_unique_username(username, user_id)
             if st == "taken":
                 await update.message.reply_text("❌ این نام کاربری قبلاً گرفته شده. نام دیگری وارد کنید:",
                                                 reply_markup=username_keyboard())
