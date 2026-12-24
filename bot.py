@@ -70,6 +70,11 @@ CHANNEL = env_required("CHANNEL_USERNAME")
 PANEL_URL = env_required("PANEL_URL").rstrip("/")
 PANEL_API_KEY = env_required("PANEL_API_KEY")
 PANEL_GROUP_NAME = os.environ.get("PANEL_GROUP_ID", "group1")
+# پنل NEXORA (پنل خودمان) — فقط برای گزینهٔ «خرید کانفیگ نت ملی» استفاده می‌شود
+NEXORA_URL = os.environ.get("NEXORA_URL", "").strip().rstrip("/")
+if NEXORA_URL and not NEXORA_URL.endswith("/api/bot/v1"):
+    NEXORA_URL += "/api/bot/v1"
+NEXORA_KEY = os.environ.get("NEXORA_KEY", "").strip()
 BRAND = os.environ.get("BRAND_NAME", "SpeedUR")
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 PORT = os.environ.get("PORT")
@@ -118,6 +123,7 @@ for _vk, (_gb, _prices) in VOLUMES.items():
 
 # ============================ متن‌ها و دکمه‌ها ============================
 BTN_NEW = "🚀 خرید سرویس جدید"
+BTN_NATIONAL = "خرید کانفیگ نت ملی🔥"
 BTN_TEST = "🧪 اکانت تست"
 BTN_RENEW = "♻️ تمدید سرویس"
 BTN_MY = "📲 سرویس های من"
@@ -132,7 +138,7 @@ BTN_AUTO = "🎲 خودکار انتخاب کن!"
 BTN_BACK = "🏠 بازگشت به منوی اصلی"
 
 # BTN_AUTO عمداً در این مجموعه نیست (فقط در مرحله انتخاب نام کاربری معنی دارد)
-MENU_BUTTONS = {BTN_NEW, BTN_TEST, BTN_RENEW, BTN_MY, BTN_HELP, BTN_CREDIT,
+MENU_BUTTONS = {BTN_NEW, BTN_NATIONAL, BTN_TEST, BTN_RENEW, BTN_MY, BTN_HELP, BTN_CREDIT,
                 BTN_INVITE, BTN_SUPPORT, BTN_AGENT, BTN_ORDERS, BTN_CANCEL_RECEIPT, BTN_BACK}
 
 SUPPORT_TEXT = ("لطفا در قالب یک پیام درخواست و نکات قابل ملاحظه درباره خود را ارسال کرده "
@@ -171,7 +177,8 @@ ORDER_STATUS_FA = {"awaiting_receipt": "منتظر رسید", "pending": "در �
                    "processing": "در حال انجام", "done": "✅ انجام شد", "rejected": "❌ رد شد",
                    "cancelled": "لغو شد", "expired": "منقضی", "failed": "ناموفق",
                    "need_username": "منتظر نام کاربری جدید"}
-KIND_FA = {"credit": "شارژ کیف پول", "new": "خرید سرویس جدید", "renew": "تمدید سرویس"}
+KIND_FA = {"credit": "شارژ کیف پول", "new": "خرید سرویس جدید", "renew": "تمدید سرویس",
+           "national": "خرید کانفیگ نت ملی🔥"}
 
 USERNAME_RE = re.compile(r"^[a-z0-9_]{3,20}$")
 HTML = ParseMode.HTML
@@ -298,6 +305,11 @@ def init_db():
         cols = [r["name"] for r in c.execute("PRAGMA table_info(users)")]
         if "banned" not in cols:
             c.execute("ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0")
+        scols = [r["name"] for r in c.execute("PRAGMA table_info(services)")]
+        if "sub_id" not in scols:
+            c.execute("ALTER TABLE services ADD COLUMN sub_id INTEGER")
+        if "panel" not in scols:
+            c.execute("ALTER TABLE services ADD COLUMN panel TEXT NOT NULL DEFAULT 'legacy'")
 
 
 # ---- تنظیمات ----
@@ -381,10 +393,16 @@ def try_deduct(uid, amount) -> bool:
 
 
 # ---- سرویس‌ها ----
-def add_service(uid, username, title, gb, days, link):
+def add_service(uid, username, title, gb, days, link, sub_id=None, panel="legacy"):
     with conn() as c:
-        c.execute("INSERT INTO services(user_id, username, title, gb, days, link, created_at) "
-                  "VALUES(?,?,?,?,?,?,?)", (uid, username, title, gb, days, link, now_str()))
+        c.execute("INSERT INTO services(user_id, username, title, gb, days, link, sub_id, panel, created_at) "
+                  "VALUES(?,?,?,?,?,?,?,?,?)", (uid, username, title, gb, days, link, sub_id, panel, now_str()))
+
+
+def get_service_any(uname):
+    """سرویس با این نام کاربری در کل ربات (نام کاربری فقط برچسب داخل ربات است و یکتاست)."""
+    with conn() as c:
+        return c.execute("SELECT * FROM services WHERE lower(username)=lower(?) LIMIT 1", (uname,)).fetchone()
 
 
 def user_services(uid):
@@ -668,7 +686,7 @@ async def get_group_ids():
         return _fallback_groups()
 
 
-async def panel_get_user(username):
+async def legacy_get_user(username):
     try:
         r = await panel("GET", f"/api/user/{username}")
         if r.status_code == 200:
@@ -803,6 +821,17 @@ async def panel_renew(username: str, gb: float, days: int):
 
 
 async def panel_change_status(username: str, status: str) -> bool:
+    svc = get_service_any(username)
+    if svc and svc["panel"] == "nexora":
+        # Bot API پنل NEXORA فقط توقف اشتراک را دارد
+        if status != "disabled" or not svc["sub_id"]:
+            return False
+        try:
+            r = await nx("POST", f"/subscriptions/{int(svc['sub_id'])}/disable", json={"telegramId": int(svc["user_id"])})
+            return r.status_code == 200
+        except Exception as e:
+            logger.warning(f"nexora disable: {e}")
+            return False
     try:
         resp = await panel("PUT", f"/api/user/{username}", json={"status": status})
         return resp.status_code in (200, 201)
@@ -811,6 +840,10 @@ async def panel_change_status(username: str, status: str) -> bool:
 
 
 async def panel_revoke_sub(username: str) -> str:
+    svc = get_service_any(username)
+    if svc and svc["panel"] == "nexora":
+        # Bot API پنل NEXORA امکان ساخت لینک جدید ندارد
+        return ""
     try:
         resp = await panel("POST", f"/api/user/{username}/revoke_sub")
         if resp.status_code in (200, 201):
@@ -818,6 +851,187 @@ async def panel_revoke_sub(username: str) -> str:
     except Exception as e:
         logger.warning(f"panel_revoke_sub: {e}")
     return ""
+
+
+# ============================== پنل NEXORA (نت ملی) ==============================
+# فقط گزینهٔ «خرید کانفیگ نت ملی» و تمدید/مدیریت همان سرویس‌ها از این لایه استفاده می‌کند.
+# هر خرید یک سفارش واقعی در پنل NEXORA می‌سازد و کانفیگ VLESS از طریق 3x-ui ساخته می‌شود.
+NEX_HTTP: "httpx.AsyncClient | None" = None
+_PLANS_CACHE = {"t": 0.0, "items": []}
+
+
+class NexError(Exception):
+    pass
+
+
+def nexora_available() -> bool:
+    return bool(NEXORA_URL and NEXORA_KEY)
+
+
+async def nx(method: str, path: str, **kw):
+    if NEX_HTTP is None or not nexora_available():
+        raise NexError("اتصال پنل نت ملی فعال نیست")
+    try:
+        return await NEX_HTTP.request(method, f"{NEXORA_URL}{path}",
+                                      headers={"X-API-Key": NEXORA_KEY, "Accept": "application/json"},
+                                      timeout=45.0, **kw)
+    except Exception as e:
+        raise NexError(f"ارتباط با پنل برقرار نشد: {e}")
+
+
+def nx_error(r) -> str:
+    try:
+        j = r.json()
+        if isinstance(j, dict) and j.get("error"):
+            return str(j["error"])
+    except Exception:
+        pass
+    return f"خطای پنل (کد {r.status_code})"
+
+
+async def nx_plans(force: bool = False):
+    now = time.time()
+    if force or now - _PLANS_CACHE["t"] > 300 or not _PLANS_CACHE["items"]:
+        r = await nx("GET", "/plans")
+        if r.status_code != 200:
+            raise NexError(nx_error(r))
+        _PLANS_CACHE["items"] = (r.json() or {}).get("plans") or []
+        _PLANS_CACHE["t"] = now
+    return _PLANS_CACHE["items"]
+
+
+async def nx_plan_id(gb, days):
+    """پلن NEXORA متناظر با «حجم/مدت» تعرفهٔ ربات (ساخته‌شده با اسکریپت setup-bot-plans)."""
+    cands = [p for p in await nx_plans()
+             if int(p.get("traffic_gb") or 0) == int(gb) and int(p.get("duration_days") or 0) == int(days)]
+    for p in cands:
+        if str(p.get("name", "")).startswith("ربات"):
+            return int(p["id"])
+    return int(cands[0]["id"]) if cands else None
+
+
+def nex_sub_info(sub: dict) -> dict:
+    """تبدیل اشتراک NEXORA به شکل مورد انتظار ربات (status/used/data_limit/expire/link)."""
+    status = sub.get("status") or ""
+    if status == "pending":
+        status = "on_hold"
+    elif status == "failed":
+        status = "disabled"
+    link = ""
+    for c in sub.get("configs") or []:
+        if c.get("status") != "deleted" and c.get("link"):
+            link = c["link"]
+            break
+    return {
+        "status": status,
+        "used_traffic": int(sub.get("traffic_used_bytes") or 0),
+        "data_limit": int(sub.get("traffic_limit_bytes") or 0),
+        "expire": sub.get("expires_at"),
+        "link": link,
+    }
+
+
+async def nx_get_sub(uid, sub_id):
+    try:
+        r = await nx("GET", f"/subscriptions/{int(sub_id)}", params={"telegramId": int(uid)})
+        if r.status_code == 200:
+            return (r.json() or {}).get("subscription")
+        logger.warning(f"nx_get_sub({sub_id}): HTTP {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        logger.warning(f"nx_get_sub: {e}")
+    return None
+
+
+async def panel_get_user(username):
+    """اطلاعات سرویس: سرویس‌های نت ملی از NEXORA، بقیه از پنل قبلی."""
+    svc = get_service_any(username)
+    if svc and svc["panel"] == "nexora":
+        if not svc["sub_id"]:
+            return None
+        sub = await nx_get_sub(svc["user_id"], svc["sub_id"])
+        if not sub:
+            return None
+        info = nex_sub_info(sub)
+        if info["link"] and info["link"] != svc["link"]:
+            update_service_link(username, info["link"])
+        return info
+    return await legacy_get_user(username)
+
+
+async def _nx_wait_link(uid, order_id, wait_s: float = 40.0):
+    """اگر ساخت کانفیگ در صف سرور بود، تا آماده‌شدن آن صبر می‌کند."""
+    deadline = time.time() + wait_s
+    sub = None
+    while time.time() < deadline:
+        await asyncio.sleep(3)
+        try:
+            r = await nx("GET", f"/orders/{int(order_id)}", params={"telegramId": int(uid)})
+            if r.status_code == 200:
+                sub = ((r.json() or {}).get("order") or {}).get("subscription") or sub
+                if sub and any(c.get("link") for c in (sub.get("configs") or [])):
+                    return sub
+        except Exception as e:
+            logger.warning(f"_nx_wait_link: {e}")
+    return sub
+
+
+async def _nx_subscribe(uid, plan_id, payment_ref, username=None, subscription_id=None):
+    """ثبت سفارش + تایید پرداخت + ساخت/تمدید اشتراک در NEXORA (درخواست تک‌مرحله‌ای)."""
+    payload = {"telegramId": int(uid), "planId": int(plan_id), "paymentRef": payment_ref}
+    if username:
+        payload["username"] = username
+    if subscription_id:
+        payload["subscriptionId"] = int(subscription_id)
+    r = await nx("POST", "/subscriptions", json=payload)
+    try:
+        j = r.json()
+    except Exception:
+        j = {}
+    if r.status_code not in (200, 201):
+        raise NexError(nx_error(r))
+    sub = j.get("subscription")
+    if not sub or not any(c.get("link") for c in (sub.get("configs") or [])):
+        oid = (j.get("order") or {}).get("id")
+        if oid:
+            sub = await _nx_wait_link(uid, oid) or sub
+    return sub or {}
+
+
+async def nexora_create_sub(uid, username: str, gb: float, days: int, payment_ref: str = ""):
+    """ساخت اشتراک واقعی نت ملی در NEXORA. خروجی: (True, link, sub_id) یا (False, پیام خطا)."""
+    try:
+        plan_id = await nx_plan_id(gb, days)
+        if not plan_id:
+            return False, f"پلن مناسب ({gb} گیگ / {days} روز) در پنل نت ملی تعریف نشده است."
+        sub = await _nx_subscribe(uid, plan_id, payment_ref or f"bot-{username}", username=username)
+        if not sub.get("id"):
+            return False, "پنل سفارش را ثبت کرد ولی اشتراک هنوز ساخته نشده؛ چند دقیقه دیگر دوباره تلاش کنید."
+        return True, nex_sub_info(sub)["link"], int(sub["id"])
+    except NexError as e:
+        return False, str(e)
+    except Exception as e:
+        logger.exception("nexora_create_sub")
+        return False, f"خطای غیرمنتظره در ساخت سرویس نت ملی: {e}"
+
+
+async def nexora_renew_sub(uid, username: str, sub_id, gb: float, days: int, payment_ref: str = ""):
+    if not sub_id:
+        return False, "این سرویس به پنل نت ملی وصل نیست؛ با پشتیبانی تماس بگیرید."
+    try:
+        plan_id = await nx_plan_id(gb, days)
+        if not plan_id:
+            return False, f"پلن مناسب ({gb} گیگ / {days} روز) در پنل نت ملی تعریف نشده است."
+        r = await nx("POST", f"/subscriptions/{int(sub_id)}/renew",
+                     json={"telegramId": int(uid), "planId": int(plan_id), "paymentRef": payment_ref or f"bot-{username}"})
+        if r.status_code != 200:
+            return False, nx_error(r)
+        sub = (r.json() or {}).get("subscription") or {}
+        return True, (nex_sub_info(sub)["link"] if sub else "")
+    except NexError as e:
+        return False, str(e)
+    except Exception as e:
+        logger.exception("nexora_renew_sub")
+        return False, f"خطای غیرمنتظره در تمدید سرویس نت ملی: {e}"
 
 
 # ============================== عضویت کانال و دسترسی ==============================
@@ -894,7 +1108,7 @@ async def gate(update, context, user_id) -> bool:
 # ============================== کیبوردها و متن‌ها ==============================
 def main_keyboard():
     return ReplyKeyboardMarkup([
-        [BTN_NEW], [BTN_TEST, BTN_RENEW], [BTN_MY, BTN_ORDERS],
+        [BTN_NEW, BTN_NATIONAL], [BTN_TEST, BTN_RENEW], [BTN_MY, BTN_ORDERS],
         [BTN_HELP, BTN_CREDIT], [BTN_INVITE, BTN_SUPPORT], [BTN_AGENT],
     ], resize_keyboard=True)
 
@@ -974,7 +1188,7 @@ def order_text(order) -> str:
     title, days = DURATIONS[order["dk"]]
     gb = VOLUMES[order["vk"]][0]
     base = VOLUMES[order["vk"]][1][order["dk"]]
-    kind = "تمدید سرویس" if order["kind"] == "renew" else "خرید سرویس جدید"
+    kind = {"renew": "تمدید سرویس", "national": "خرید کانفیگ نت ملی🔥"}.get(order["kind"], "خرید سرویس جدید")
     lines = [
         f"🧾 <b>پیش‌فاکتور ({kind})</b>", "",
         f"👤 نام کاربری: <code>{esc(order['username'])}</code>",
@@ -1030,7 +1244,9 @@ def gb_fmt(b) -> str:
 
 def service_view(svc, info):
     uname = svc["username"]
+    is_nx = ("panel" in svc.keys() and svc["panel"] == "nexora")
     st = None
+    link = ((info or {}).get("link") or svc["link"] or "")
     if info is None:
         status_line, usage = "⚪️ وضعیت: نامشخص (پنل در دسترس نیست)", ""
     else:
@@ -1045,27 +1261,31 @@ def service_view(svc, info):
         if exp:
             left = int((exp - time.time()) // 86400)
             usage += f"\n⏳ زمان باقی‌مانده: {max(left, 0)} روز"
+    panel_name = f"{BRAND} (نت ملی 🔥)" if is_nx else BRAND
+    link_line = f"🔗 لینک اشتراک:\n<code>{esc(link)}</code>" if link else \
+        "🔗 لینک اشتراک: هنوز آماده نیست؛ چند دقیقه دیگر دوباره «📲 سرویس های من» را بزن."
     text = (
         "📌 <b>اطلاعات سرویس شما</b>\n\n"
         f"👤 نام کاربری: <code>{esc(uname)}</code>\n"
         f"{status_line}\n"
-        f"🌐 نام پنل: {esc(BRAND)}\n"
+        f"🌐 نام پنل: {esc(panel_name)}\n"
         f"📦 نوع اشتراک: {esc(svc['title'])}{usage}\n\n"
-        f"🔗 لینک اشتراک:\n<code>{esc(svc['link'])}</code>"
+        f"{link_line}"
     )
     second_row = []
     if st == "active":
         second_row.append(InlineKeyboardButton("⏹ توقف سرویس", callback_data=f"stop_{uname}"))
-    elif st == "disabled":
+    elif st == "disabled" and not is_nx:
         second_row.append(InlineKeyboardButton("▶️ فعالسازی سرویس", callback_data=f"active_{uname}"))
     second_row.append(InlineKeyboardButton("♻️ تمدید سرویس", callback_data=f"rn_{uname}"))
-    markup = InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("📥 دریافت QR Code", callback_data=f"qr_{uname}")],
         second_row,
-        [InlineKeyboardButton("❌ حذف لینک فعلی و دریافت لینک جدید", callback_data=f"reset_confirm_{uname}")],
-        [InlineKeyboardButton("🔙 بازگشت به لیست سرویس ها", callback_data="back_to_services")],
-    ])
-    return text, markup
+    ]
+    if not is_nx:
+        rows.append([InlineKeyboardButton("❌ حذف لینک فعلی و دریافت لینک جدید", callback_data=f"reset_confirm_{uname}")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت به لیست سرویس ها", callback_data="back_to_services")])
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def send_service_to_user(bot, user_id, username, link, days, gb, renewed=False):
@@ -1135,7 +1355,19 @@ async def fulfill_order(bot, oid):
     gb = VOLUMES[o["vk"]][0]
     username = o["username"]
 
-    if o["kind"] == "new":
+    payment_ref = f"bot-order-{oid}"
+    if o["kind"] == "national":
+        # گزینهٔ «خرید کانفیگ نت ملی»: ساخت اشتراک واقعی در پنل NEXORA
+        ok, res, sub_id = await nexora_create_sub(uid, username, gb, days, payment_ref=payment_ref)
+        if not ok:
+            return False, res
+        link = res
+        try:
+            add_service(uid, username, f"{title} — نت ملی", gb, days, link, sub_id=sub_id, panel="nexora")
+        except Exception as e:
+            logger.error(f"ثبت سرویس در دیتابیس ناموفق: {e}")
+            await notify_admin(bot, f"⚠️ سرویس نت ملی {username} در پنل ساخته شد ولی در دیتابیس ثبت نشد:\n{e}\nsub_id={sub_id}")
+    elif o["kind"] == "new":
         ok, res = await panel_create_user(username, gb, days)
         if not ok:
             if res == USERNAME_EXISTS:
@@ -1148,17 +1380,25 @@ async def fulfill_order(bot, oid):
             logger.error(f"ثبت سرویس در دیتابیس ناموفق: {e}")
             await notify_admin(bot, f"⚠️ سرویس {username} در پنل ساخته شد ولی در دیتابیس ثبت نشد:\n{e}")
     else:
-        ok, res = await panel_renew(username, gb, days)
+        svc = find_service(username, uid)
+        if svc and svc["panel"] == "nexora":
+            ok, res = await nexora_renew_sub(uid, username, svc["sub_id"], gb, days, payment_ref=payment_ref)
+        else:
+            ok, res = await panel_renew(username, gb, days)
         if not ok:
             return False, res
-        svc = find_service(username, uid)
         link = res or (svc["link"] if svc else "")
-        if res and svc:
+        if res and svc and res != svc["link"]:
             update_service_link(username, res)
         clear_notified(username)
 
     set_order_status(oid, "done")
     await reward_referrer(bot, uid, o["amount"])
+    if not link:
+        await safe_send(bot, uid,
+                        "✅ پرداخت شما ثبت شد و سرویس در حال ساخت است.\n"
+                        "تا چند دقیقه دیگر دکمه «📲 سرویس های من» را بزن تا لینک تحویل داده شود.")
+        return True, ""
     try:
         await send_service_to_user(bot, uid, username, link, days, gb, renewed=(o["kind"] == "renew"))
     except Exception as e:
@@ -1565,6 +1805,15 @@ async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⏳ انتخاب مدت زمان:", reply_markup=duration_menu())
         return
 
+    if text == BTN_NATIONAL:
+        if not nexora_available():
+            await update.message.reply_text("این گزینه هنوز فعال نشده است.", reply_markup=main_keyboard())
+            return
+        context.user_data["order"] = {"kind": "national"}
+        await update.message.reply_text(
+            "🔥 خرید کانفیگ نت ملی\n\n⏳ انتخاب مدت زمان:", reply_markup=duration_menu())
+        return
+
     if text == BTN_RENEW:
         if not user_services(user_id):
             await update.message.reply_text("شما هنوز سرویسی ندارید.", reply_markup=main_keyboard())
@@ -1774,6 +2023,9 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         elif st != "active":
             await ack(q, "این سرویس فعال نیست.", True)
+            return
+        if make_active and svc["panel"] == "nexora":
+            await ack(q, "فعالسازی مجدد سرویس نت ملی از پنل مدیریت انجام می‌شود.", True)
             return
         if await panel_change_status(svc["username"], "active" if make_active else "disabled"):
             text, markup = service_view(svc, await panel_get_user(svc["username"]))
@@ -2053,6 +2305,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["order"] = order
         if order["kind"] == "renew" and order.get("username"):
             await show_order_confirm(q, order)
+            return
+        if order["kind"] == "national":
+            # برای نت ملی نام کاربری لازم نیست؛ پنل کانفیگ را با telegramId می‌سازد
+            if not nexora_available():
+                await context.bot.send_message(chat_id=user_id, text="این گزینه هنوز فعال نشده است.",
+                                               reply_markup=main_keyboard())
+                return
+            order["username"] = f"nl_{user_id}_{secrets.token_hex(2)}"
+            context.user_data["order"] = order
+            context.user_data.pop("state", None)
+            try:
+                await q.message.delete()
+            except Exception:
+                pass
+            await context.bot.send_message(chat_id=user_id, text=order_text(order), parse_mode=HTML,
+                                           reply_markup=confirm_menu(order))
             return
         context.user_data["state"] = "waiting_username"
         try:
@@ -2364,11 +2632,25 @@ async def cmd_smstest(update, context):
 
 
 async def cmd_panelcheck(update, context):
+    lines = []
     try:
         r = await panel("GET", "/api/groups")
-        await update.message.reply_text(f"🟢 پنل پاسخ داد (کد {r.status_code})")
+        lines.append(f"🟢 پنل قبلی پاسخ داد (کد {r.status_code})")
     except Exception as e:
-        await update.message.reply_text(f"🔴 اتصال به پنل ناموفق: {e}")
+        lines.append(f"🔴 اتصال به پنل قبلی ناموفق: {e}")
+    if not nexora_available():
+        lines.append("⚪️ پنل نت ملی تنظیم نشده (NEXORA_URL / NEXORA_KEY)")
+    else:
+        try:
+            r = await nx("GET", "/ping")
+            if r.status_code == 200:
+                plans = await nx_plans(force=True)
+                lines.append(f"🟢 اتصال به پنل NEXORA (نت ملی) برقرار است | پلن‌ها: {len(plans)}")
+            else:
+                lines.append(f"🔴 پنل NEXORA خطا داد: کد {r.status_code} — {nx_error(r)}")
+        except Exception as e:
+            lines.append(f"🔴 اتصال به پنل NEXORA ناموفق: {e}")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def cmd_backup(update, context):
@@ -2501,8 +2783,9 @@ _BG_TASKS = []
 
 
 async def post_init(app: Application):
-    global HTTP, _BOT, _LOOP
+    global HTTP, NEX_HTTP, _BOT, _LOOP
     HTTP = httpx.AsyncClient()
+    NEX_HTTP = httpx.AsyncClient() if nexora_available() else None
     _BOT = app.bot
     _LOOP = asyncio.get_running_loop()
     _BG_TASKS.append(asyncio.create_task(backup_loop(app)))
@@ -2516,6 +2799,8 @@ async def post_shutdown(app: Application):
     _BG_TASKS.clear()
     if HTTP:
         await HTTP.aclose()
+    if NEX_HTTP:
+        await NEX_HTTP.aclose()
 
 
 def main():
