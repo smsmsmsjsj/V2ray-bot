@@ -1,7 +1,3 @@
-کد تلگرام اخرین اپیدت ( ۳ دی ۱۴۰۵ )
-
-
-
 
 requirements: python-telegram-bot22.* httpx qrcode[pil]
 اختیاری: فایل .env کنار bot.py با خطوط KEY=VALUE
